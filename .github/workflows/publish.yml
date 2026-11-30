@@ -16,6 +16,7 @@ on:
           - dtr
           - password
           - media-library
+          - poe2
       source_run:
         description: Number of a successful private handoff run
         required: true
@@ -91,6 +92,7 @@ jobs:
             dtr) profile=dtr-worker-production; environment=bound-worker-production ;;
             password) profile=password-worker-production; environment=bound-worker-production ;;
             media-library) profile=media-library-production; environment=bound-worker-production ;;
+            poe2) profile=poe2-production; environment=bound-worker-production ;;
             *) exit 1 ;;
           esac
           printf 'profile=%s\nenvironment=%s\n' "$profile" "$environment" >> "$GITHUB_OUTPUT"
@@ -105,10 +107,10 @@ jobs:
       HANDOFF_PROFILE: ${{ needs.select.outputs.profile }}
       SOURCE_RUN_ID: ${{ inputs.source_run }}
       SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-      SOURCE_WORKFLOW_BRANCH: ${{ needs.select.outputs.profile == 'media-library-production' && 'main' || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKFLOW_BRANCH || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKFLOW_BRANCH || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKFLOW_BRANCH || needs.select.outputs.profile != 'ledger-worker-production' && secrets.SOURCE_WORKFLOW_BRANCH))) }}
-      SOURCE_WORKFLOW_SHA: ${{ needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_WORKFLOW_SHA || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKFLOW_SHA || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKFLOW_SHA || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKFLOW_SHA || needs.select.outputs.profile != 'ledger-worker-production' && secrets.SOURCE_WORKFLOW_SHA))) }}
-      WORKER_NAME: ${{ needs.select.outputs.profile == 'media-library-production' && 'media-library' || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKER_NAME || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKER_NAME || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKER_NAME || needs.select.outputs.profile != 'ledger-worker-production' && secrets.WORKER_NAME))) }}
-      WORKER_DATABASE_ID: ${{ needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_DATABASE_ID || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_DATABASE_ID || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_DATABASE_ID || needs.select.outputs.profile != 'ledger-worker-production' && secrets.WORKER_DATABASE_ID)) }}
+      SOURCE_WORKFLOW_BRANCH: ${{ needs.select.outputs.profile == 'poe2-production' && 'main' || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && 'main' || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKFLOW_BRANCH || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKFLOW_BRANCH || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKFLOW_BRANCH || needs.select.outputs.profile != 'ledger-worker-production' && secrets.SOURCE_WORKFLOW_BRANCH)))) }}
+      SOURCE_WORKFLOW_SHA: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_WORKFLOW_SHA || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_WORKFLOW_SHA || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKFLOW_SHA || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKFLOW_SHA || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKFLOW_SHA || needs.select.outputs.profile != 'ledger-worker-production' && secrets.SOURCE_WORKFLOW_SHA)))) }}
+      WORKER_NAME: ${{ needs.select.outputs.profile == 'poe2-production' && 'poe2-planner' || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && 'media-library' || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKER_NAME || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKER_NAME || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKER_NAME || needs.select.outputs.profile != 'ledger-worker-production' && secrets.WORKER_NAME)))) }}
+      WORKER_DATABASE_ID: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_DATABASE_ID || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_DATABASE_ID || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_DATABASE_ID || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_DATABASE_ID || needs.select.outputs.profile != 'ledger-worker-production' && secrets.WORKER_DATABASE_ID))) }}
       WORKER_DATABASE_NAME: ${{ needs.select.outputs.profile == 'spa-worker-production' && secrets.WORKER_DATABASE_NAME }}
       WORKER_SERVICE: ${{ needs.select.outputs.profile == 'routed-worker-production' && secrets.WORKER_SERVICE }}
       WORKER_ENTRYPOINT: ${{ needs.select.outputs.profile == 'routed-worker-production' && secrets.WORKER_ENTRYPOINT }}
@@ -144,7 +146,7 @@ jobs:
         env:
           APPROVED_ARTIFACT: ${{ steps.approval.outputs.artifact }}
           # 4.156.2 fixes dashboard metadata lookup with a Worker-scoped token.
-          WRANGLER_VERSION: ${{ needs.select.outputs.profile == 'media-library-production' && '4.156.2' || '4.156.0' }}
+          WRANGLER_VERSION: ${{ (needs.select.outputs.profile == 'media-library-production' || needs.select.outputs.profile == 'poe2-production') && '4.156.2' || '4.156.0' }}
         run: |
           [[ -n "$APPROVED_ARTIFACT" ]]
           node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
@@ -155,8 +157,12 @@ jobs:
           PUBLISH: 'true'
           HANDOFF_ACTIONS_READ: ${{ steps.handoff-token.outputs.token }}
           APPROVED_ARTIFACT: ${{ steps.approval.outputs.artifact }}
+          POE2_OWNER_EMAIL: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_OWNER_EMAIL || '' }}
+          POE2_GOOGLE_CLIENT_ID: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_GOOGLE_CLIENT_ID || '' }}
+          POE2_GOOGLE_CLIENT_SECRET: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_GOOGLE_CLIENT_SECRET || '' }}
+          POE2_SESSION_SECRET: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_SESSION_SECRET || '' }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'ledger-worker-production' && secrets.CLOUDFLARE_API_TOKEN))) }}
+          CLOUDFLARE_API_TOKEN: ${{ needs.select.outputs.profile == 'poe2-production' && secrets.POE2_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && secrets.MEDIA_LIBRARY_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'ledger-worker-production' && secrets.CLOUDFLARE_API_TOKEN)))) }}
         run: |
           export WRANGLER_BIN="$RUNNER_TEMP/wrangler/node_modules/wrangler/bin/wrangler.js"
           python3 publisher.py
