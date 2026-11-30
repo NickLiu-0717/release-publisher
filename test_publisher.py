@@ -135,6 +135,7 @@ class PublisherTests(TestCase):
             'dtr': ('dtr-worker-production', 'bound-worker-production'),
             'password': ('password-worker-production', 'bound-worker-production'),
             'media-library': ('media-library-production', 'bound-worker-production'),
+            'poe2': ('poe2-production', 'bound-worker-production'),
         }
         declared = selection.split('        options:\n', 1)[1].split('      source_run:', 1)[0]
         self.assertEqual({line.strip().removeprefix('- ') for line in declared.splitlines()},
@@ -148,6 +149,7 @@ class PublisherTests(TestCase):
         self.assertIn("profile == 'dtr-worker-production' && secrets.DTR_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'dtr-worker-production' && (", deploy)
         self.assertIn("profile == 'password-worker-production' && secrets.PASSWORD_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'password-worker-production' && (", deploy)
         self.assertIn("profile == 'media-library-production' && secrets.MEDIA_LIBRARY_CLOUDFLARE_API_TOKEN || needs.select.outputs.profile != 'media-library-production' && (", deploy)
+        self.assertIn("profile == 'poe2-production' && secrets.POE2_CLOUDFLARE_API_TOKEN ||", deploy)
         self.assertEqual(workflow.count('name: Deploy privately built artifact'), 1)
         self.assertEqual(workflow.count('      - name: Verify privately built artifact'), 1)
         for other in workflow_directory.iterdir():
@@ -478,7 +480,7 @@ class PublisherTests(TestCase):
             'SOURCE_WORKFLOW_SHA': SHA, 'SOURCE_WORKFLOW_BRANCH': 'main', 'SOURCE_RUN_ID': '5',
         }
         for profile in ('production', 'bound-worker', 'routed-worker-production',
-                        'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production'):
+                        'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production', 'poe2-production'):
             env['HANDOFF_PROFILE'] = profile
             with self.subTest(profile=profile), mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(publisher, 'github', side_effect=lambda path, token: self.read(path)), \
@@ -486,3 +488,52 @@ class PublisherTests(TestCase):
                 with self.assertRaisesRegex(publisher.Rejected, 'approved ID and digest'):
                     publisher.run()
                 uploader.assert_not_called()
+
+    def test_poe2_publishes_only_the_verified_package_and_preserves_private_asset_routing(self):
+        worker = 'poe2-planner'
+        config = {'name': worker, 'main': 'worker.js', 'compatibility_date': '2026-11-30',
+                  'workers_dev': True, 'preview_urls': False, 'keep_vars': True,
+                  'assets': {'directory': './public', 'binding': 'ASSETS', 'run_worker_first': True,
+                             'html_handling': 'none', 'not_found_handling': 'none'},
+                  'vars': {'APP_ORIGIN': 'https://poe2-planner.gnliu.workers.dev'},
+                  'd1_databases': [{'binding': 'DB', 'database_name': worker, 'database_id': DATABASE}]}
+        stream = io.BytesIO()
+        with ZipFile(stream, 'w') as archive:
+            archive.writestr('wrangler.json', json.dumps(config))
+            archive.writestr('worker.js', 'verified worker')
+            for name in ('index.html', 'sw.js', 'planner-192.png', 'planner-512.png', 'planner.svg'):
+                archive.writestr('public/' + name, 'fixture')
+            archive.writestr('public/manifest.webmanifest',
+                             json.dumps({'id': './', 'start_url': './', 'scope': './', 'display': 'standalone'}))
+        data = stream.getvalue()
+        self.artifacts['artifacts'][0]['digest'] = digest(data)
+        env = {'HANDOFF_PROFILE': 'poe2-production', 'HANDOFF_ACTIONS_READ': 'read-only-fixture',
+               'SOURCE_REPOSITORY': 'example/private', 'SOURCE_WORKFLOW_SHA': SHA,
+               'SOURCE_WORKFLOW_BRANCH': 'main', 'SOURCE_RUN_ID': '5', 'WORKER_NAME': worker,
+               'WORKER_DATABASE_ID': DATABASE, 'PATH': 'fixture', 'WRANGLER_BIN': '/test/wrangler.js',
+               'CLOUDFLARE_ACCOUNT_ID': 'account-fixture', 'CLOUDFLARE_API_TOKEN': 'upload-fixture',
+               'POE2_GOOGLE_CLIENT_ID': 'client-fixture', 'POE2_GOOGLE_CLIENT_SECRET': 'secret-fixture',
+               'POE2_OWNER_EMAIL': 'owner@example.test', 'POE2_SESSION_SECRET': 's' * 48}
+
+        def fetch(path, token, download=False, limit=publisher.MAX_ARCHIVE):
+            return data if download else self.read(path)
+
+        def upload(args, cwd, **options):
+            self.assertEqual((cwd / 'worker.js').read_text(), 'verified worker')
+            self.assertEqual(json.loads((cwd / 'wrangler.json').read_text()), config)
+            secrets = json.loads(Path(args[args.index('--secrets-file') + 1]).read_text())
+            self.assertEqual(secrets['GOOGLE_CLIENT_SECRET'], 'secret-fixture')
+            self.assertIn('--no-bundle', args)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(publisher, 'github', side_effect=fetch), \
+                mock.patch.object(publisher.subprocess, 'run', side_effect=upload) as uploader:
+            publisher.run()
+            uploader.assert_not_called()
+            os.environ.update(PUBLISH='true', APPROVED_ARTIFACT=f'9:{digest(data)}')
+            publisher.run()
+            uploader.assert_called_once()
+            os.environ['WORKER_DATABASE_ID'] = publisher.FIXTURE_DATABASE
+            with self.assertRaisesRegex(publisher.Rejected, 'deployment settings'):
+                publisher.run()
+            uploader.assert_called_once()

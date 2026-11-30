@@ -88,7 +88,7 @@ def select_artifact(read, repository, trusted_sha, run_id, branch='main'):
     return artifact
 
 
-def unpack_verified(data, expected_digest, directory, extended=False, asset_dir='public', ledger=False, dtr=False, password=False, media_library=False):
+def unpack_verified(data, expected_digest, directory, extended=False, asset_dir='public', ledger=False, dtr=False, password=False, media_library=False, poe2=False):
     limit = MAX_ISOLATED_ARCHIVE if extended else MAX_ARCHIVE
     require(len(data) <= limit, 'Artifact archive is too large.')
     digest = 'sha256:' + hashlib.sha256(data).hexdigest()
@@ -122,7 +122,7 @@ def unpack_verified(data, expected_digest, directory, extended=False, asset_dir=
                                                                'dtr-import.js', 'gmail-send.js'))
         elif extended:
             required.update(f'{asset_dir}/{name}' for name in ('sw.js', 'manifest.webmanifest'))
-            if not (ledger or password or media_library):
+            if not (ledger or password or media_library or poe2):
                 required.add(f'{asset_dir}/app.mjs')
         else:
             required.add('public/boot.js')
@@ -322,6 +322,27 @@ def check_password_worker(directory, worker):
     require(actual == expected, 'Unexpected password Worker assets.')
 
 
+def check_poe2_worker(directory, worker, database):
+    require(worker == 'poe2-planner' and re.fullmatch(r'[0-9a-f-]{36}', database)
+            and database != '00000000-0000-4000-8000-000000000001',
+            'Missing approved POE2 Worker or D1 binding.')
+    config = json.loads((directory / 'wrangler.json').read_text(encoding='utf-8'))
+    require(config == {
+        'name': worker, 'main': 'worker.js', 'compatibility_date': '2026-11-30',
+        'workers_dev': True, 'preview_urls': False, 'keep_vars': True,
+        'assets': {'directory': './public', 'binding': 'ASSETS', 'run_worker_first': True,
+                   'html_handling': 'none', 'not_found_handling': 'none'},
+        'vars': {'APP_ORIGIN': 'https://poe2-planner.gnliu.workers.dev'},
+        'd1_databases': [{'binding': 'DB', 'database_name': worker, 'database_id': database}],
+    }, 'Unexpected POE2 deployment settings.')
+    assets = directory / 'public'
+    manifest = json.loads((assets / 'manifest.webmanifest').read_text(encoding='utf-8'))
+    require([manifest.get(key) for key in ('id', 'start_url', 'scope', 'display')] ==
+            ['./', './', './', 'standalone'], 'Unexpected POE2 installation identity.')
+    require(all((assets / icon).is_file() for icon in ('planner-192.png', 'planner-512.png', 'planner.svg')),
+            'Incomplete POE2 installation assets.')
+
+
 def redacted_worker_failure(output):
     plain = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', output or '')
     codes = list(dict.fromkeys(re.findall(r'\[code:\s*(\d{3,7})\]', plain)))[:5]
@@ -346,7 +367,7 @@ def redacted_worker_failure(output):
 def run():
     profile = os.environ.get('HANDOFF_PROFILE', 'production')
     require(profile in ('production', 'isolated', 'bound-worker', 'routed-worker', 'routed-worker-production',
-                        'spa-worker', 'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production', 'password-worker-production', 'media-library-production'), 'Unknown Worker handoff profile.')
+                        'spa-worker', 'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production', 'password-worker-production', 'media-library-production', 'poe2-production'), 'Unknown Worker handoff profile.')
     isolated = profile == 'isolated'
     extended = profile != 'production'
     spa = profile in ('spa-worker', 'spa-worker-production')
@@ -354,6 +375,7 @@ def run():
     dtr = profile == 'dtr-worker-production'
     password = profile == 'password-worker-production'
     media_library = profile == 'media-library-production'
+    poe2 = profile == 'poe2-production'
     publishing = os.environ.get('PUBLISH') == 'true'
     approval_output = os.environ.get('RECORD_ARTIFACT_APPROVAL') == 'true'
     require(not (publishing and approval_output), 'Artifact approval cannot deploy.')
@@ -375,13 +397,15 @@ def run():
         directory = Path(workspace)
         asset_dir = 'dist-worker' if password else 'dist' if spa or ledger or dtr else 'public'
         unpack_verified(data, artifact['digest'], directory, extended, asset_dir,
-                        ledger=ledger, dtr=dtr, password=password, media_library=media_library)
+                        ledger=ledger, dtr=dtr, password=password, media_library=media_library, poe2=poe2)
         if isolated:
             check_isolated_worker(directory, os.environ['WORKER_NAME'], os.environ['WORKER_DATABASE_ID'])
             print('Verified the isolated private artifact and its synthetic settings.')
             return
         settings = (directory, os.environ['WORKER_NAME'], os.environ['WORKER_DATABASE_ID'])
-        if media_library:
+        if poe2:
+            check_poe2_worker(*settings)
+        elif media_library:
             check_media_library(*settings)
         elif password:
             check_password_worker(directory, os.environ['WORKER_NAME'])
@@ -409,12 +433,22 @@ def run():
         env = {'PATH': os.environ['PATH'], 'CI': 'true', 'WRANGLER_SEND_METRICS': 'false',
                'XDG_CONFIG_HOME': str(directory / '.work'),
                'CLOUDFLARE_ACCOUNT_ID': account, 'CLOUDFLARE_API_TOKEN': credential}
-        diagnostics = {'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT, 'encoding': 'utf-8', 'errors': 'replace'} if media_library else {
+        args = ['node', os.environ['WRANGLER_BIN'], 'deploy', '--config', 'wrangler.json', '--no-bundle']
+        if poe2:
+            values = {name: os.environ.get('POE2_' + name, '') for name in
+                      ('OWNER_EMAIL', 'GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'SESSION_SECRET')}
+            require(all(values.values()) and len(values['SESSION_SECRET']) >= 32,
+                    'Protected POE2 login settings are unavailable.')
+            path = directory / '.poe2-secrets.json'
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as data_file:
+                json.dump(values, data_file)
+            args += ['--secrets-file', str(path)]
+        diagnostics = {'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT, 'encoding': 'utf-8', 'errors': 'replace'} if (media_library or poe2) else {
             'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL
         }
-        result = subprocess.run(['node', os.environ['WRANGLER_BIN'], 'deploy', '--config', 'wrangler.json', '--no-bundle'],
+        result = subprocess.run(args,
                                 cwd=directory, env=env, timeout=180, **diagnostics)
-        if media_library and result.returncode:
+        if (media_library or poe2) and result.returncode:
             print(redacted_worker_failure(result.stdout), flush=True)
         require(result.returncode == 0, 'Cloudflare deployment did not report success; inspect Cloudflare before retrying.')
         print('Cloudflare deployment succeeded.')
