@@ -11,7 +11,6 @@ from zipfile import ZipFile
 import publisher
 
 
-SHA = 'a' * 40
 DATABASE = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
 
@@ -182,12 +181,32 @@ class PublisherTests(TestCase):
         self.directory = Path(self.workspace.name)
         self.run = {'id': 5, 'head_branch': 'main', 'path': '.github/workflows/release.yml',
                     'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success',
-                    'head_sha': SHA, 'run_attempt': 2}
-        self.jobs = {'jobs': [{'name': 'verify', 'conclusion': 'success',
-                               'steps': [{'name': publisher.VERIFIED_STEP, 'conclusion': 'success'}]}]}
-        self.jobs['jobs'].extend({'name': name, 'conclusion': 'success'} for name in ('plan', 'prepare'))
+                    'run_attempt': 2, 'run_started_at': '2026-12-02T08:00:00Z',
+                    'updated_at': '2026-12-02T08:04:00Z',
+                    'repository': {'id': 100, 'private': True, 'full_name': 'example/private'},
+                    'head_repository': {'id': 100}}
+        self.jobs = {'jobs': [{'name': 'validate / verify', 'conclusion': 'success',
+                               'steps': [{'name': 'Store verified handoff artifact', 'conclusion': 'success'},
+                                         {'name': 'Store verified private dry-run artifact', 'conclusion': 'success'}]},
+                              {'name': 'validate / seal', 'conclusion': 'success',
+                               'steps': [{'name': 'Issue proof for the verified private archive', 'conclusion': 'success'}]}]}
+        self.jobs['jobs'].extend({'name': f'validate / {name}', 'conclusion': 'success'} for name in ('plan', 'prepare'))
+        stream = io.BytesIO()
+        with ZipFile(stream, 'w') as archive:
+            archive.writestr('proof.jwt', 'github-fixture.jwt.signature')
+        self.proof = stream.getvalue()
         self.artifacts = {'artifacts': [{'id': 9, 'name': 'verified-handoff-5-2', 'expired': False,
-                                         'digest': digest(package())}]}
+                                         'digest': digest(package())},
+                                        {'id': 8, 'name': 'handoff-proof-5-2', 'expired': False,
+                                         'digest': digest(self.proof)}]}
+        self.verified_proof = self.enterContext(mock.patch.object(publisher, 'verify_workflow_proof'))
+
+    def select(self):
+        return publisher.signed_handoff(self.read, lambda path: self.proof, self.verified_proof,
+                                        'example/private', '5', 'main', 'fitness', 'production')
+
+    def downloaded(self, path, data):
+        return self.proof if '/artifacts/8/' in path else data
 
     def read(self, path):
         if '/jobs?' in path:
@@ -197,11 +216,11 @@ class PublisherTests(TestCase):
         return self.run
 
     def test_only_exact_attempt_of_approved_run_is_selected(self):
-        selected = publisher.select_artifact(self.read, 'example/private', SHA, '5')
+        selected = self.select()
         self.assertEqual(selected['id'], 9)
         self.run['run_attempt'] = 3
-        with self.assertRaisesRegex(publisher.Rejected, 'missing or expired'):
-            publisher.select_artifact(self.read, 'example/private', SHA, '5')
+        with self.assertRaisesRegex(publisher.Rejected, 'workflow proof is missing'):
+            self.select()
 
     def test_spa_worker_requires_exact_target_bindings_and_routing(self):
         config = {
@@ -296,19 +315,20 @@ class PublisherTests(TestCase):
                 with self.assertRaisesRegex(publisher.Rejected, 'Unexpected Ledger'):
                     publisher.check_ledger_worker(self.directory, 'ledger', DATABASE)
 
-    def test_rejects_wrong_controller_commit_and_skipped_validation(self):
-        with self.assertRaisesRegex(publisher.Rejected, 'unapproved'):
-            publisher.select_artifact(self.read, 'example/private', 'b' * 40, '5')
+    def test_rejects_wrong_controller_branch_and_skipped_validation(self):
+        with mock.patch.dict(self.run, head_branch='unexpected'):
+            with self.assertRaisesRegex(publisher.Rejected, 'outside the approved controller'):
+                self.select()
         self.jobs['jobs'][0]['steps'][0]['conclusion'] = 'skipped'
-        with self.assertRaisesRegex(publisher.Rejected, 'verification did not produce'):
-            publisher.select_artifact(self.read, 'example/private', SHA, '5')
+        with self.assertRaisesRegex(publisher.Rejected, 'verification did not store'):
+            self.select()
 
     def test_completed_run_must_include_successful_plan_and_prepare(self):
         for name in ('plan', 'prepare'):
-            job = next(job for job in self.jobs['jobs'] if job['name'] == name)
+            job = next(job for job in self.jobs['jobs'] if job['name'] == f'validate / {name}')
             with self.subTest(job=name), mock.patch.dict(job, conclusion='skipped'):
                 with self.assertRaisesRegex(publisher.Rejected, f'Source {name} job did not succeed'):
-                    publisher.select_artifact(self.read, 'example/private', SHA, '5')
+                    self.select()
 
     def test_rejects_changed_archive_and_parent_paths(self):
         with self.assertRaisesRegex(publisher.Rejected, 'digest differs'):
@@ -332,13 +352,13 @@ class PublisherTests(TestCase):
     def test_operational_entry_hands_same_worker_to_uploader_only_after_verification(self):
         data = package()
         env = {'HANDOFF_ACTIONS_READ': 'source-fixture', 'SOURCE_REPOSITORY': 'example/private',
-               'SOURCE_WORKFLOW_SHA': SHA, 'SOURCE_RUN_ID': '5', 'WORKER_NAME': 'example',
+               'RELEASE_PROJECT': 'fitness', 'SOURCE_RUN_ID': '5', 'WORKER_NAME': 'example',
                'WORKER_DATABASE_ID': DATABASE, 'PATH': 'fixture', 'WRANGLER_BIN': '/test/wrangler.js',
                'CLOUDFLARE_ACCOUNT_ID': 'account-fixture', 'CLOUDFLARE_API_TOKEN': 'upload-fixture'}
 
         def fetch(path, token, download=False, limit=publisher.MAX_ARCHIVE):
             self.assertEqual(token, 'source-fixture')
-            return data if download else self.read(path)
+            return self.downloaded(path, data) if download else self.read(path)
 
         def upload(args, cwd, env, **options):
             self.assertIn('--no-bundle', args)
@@ -377,15 +397,15 @@ class PublisherTests(TestCase):
         data = isolated_package()
         self.run['head_branch'] = 'example-isolation'
         self.artifacts['artifacts'][0]['digest'] = digest(data)
+        self.artifacts['artifacts'][0]['name'] = 'verified-calendar-dry-run-5-2'
         env = {'HANDOFF_PROFILE': 'isolated', 'HANDOFF_ACTIONS_READ': 'source-fixture',
-               'SOURCE_REPOSITORY': 'example/private', 'SOURCE_WORKFLOW_SHA': SHA,
-               'SOURCE_WORKFLOW_BRANCH': 'example-isolation', 'SOURCE_RUN_ID': '5',
-               'WORKER_NAME': 'example-ci', 'WORKER_DATABASE_ID': publisher.FIXTURE_DATABASE}
+               'SOURCE_REPOSITORY': 'example/private', 'RELEASE_PROJECT': 'calendar',
+               'HANDOFF_MODE': 'fixture', 'SOURCE_RUN_ID': '5'}
 
         def fetch(path, token, download=False, limit=publisher.MAX_ARCHIVE):
             if download:
-                self.assertEqual(limit, 32 * 1024 * 1024)
-                return data
+                self.assertEqual(limit, 32768 if '/artifacts/8/' in path else 32 * 1024 * 1024)
+                return self.downloaded(path, data)
             return self.read(path)
 
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(publisher, 'github', side_effect=fetch), \
@@ -395,8 +415,8 @@ class PublisherTests(TestCase):
             with self.assertRaisesRegex(publisher.Rejected, 'cannot deploy'):
                 publisher.run()
             os.environ['PUBLISH'] = 'false'
-            os.environ['SOURCE_WORKFLOW_BRANCH'] = 'main'
-            with self.assertRaisesRegex(publisher.Rejected, 'unapproved'):
+            os.environ['HANDOFF_MODE'] = 'production'
+            with self.assertRaisesRegex(publisher.Rejected, 'outside the approved controller'):
                 publisher.run()
             uploader.assert_not_called()
 
@@ -421,17 +441,15 @@ class PublisherTests(TestCase):
                 for member in original.namelist():
                     archive.writestr(member, json.dumps(config) if member == 'wrangler.json' else original.read(member))
         data = stream.getvalue()
-        self.run['head_branch'] = 'example-bound'
         self.artifacts['artifacts'][0]['digest'] = digest(data)
         env = {'HANDOFF_PROFILE': 'bound-worker', 'HANDOFF_ACTIONS_READ': 'source-fixture',
-               'SOURCE_REPOSITORY': 'example/private', 'SOURCE_WORKFLOW_SHA': SHA,
-               'SOURCE_WORKFLOW_BRANCH': 'example-bound', 'SOURCE_RUN_ID': '5',
+               'SOURCE_REPOSITORY': 'example/private', 'RELEASE_PROJECT': 'calendar', 'SOURCE_RUN_ID': '5',
                'WORKER_NAME': 'example', 'WORKER_DATABASE_ID': DATABASE, 'PATH': 'fixture',
                'WRANGLER_BIN': '/test/wrangler.js', 'CLOUDFLARE_ACCOUNT_ID': 'account-fixture',
                'CLOUDFLARE_API_TOKEN': 'upload-fixture'}
 
         def fetch(path, token, download=False, limit=publisher.MAX_ARCHIVE):
-            return data if download else self.read(path)
+            return self.downloaded(path, data) if download else self.read(path)
 
         def upload(args, cwd, **options):
             self.assertIn('--no-bundle', args)
@@ -477,13 +495,14 @@ class PublisherTests(TestCase):
         env = {
             'HANDOFF_PROFILE': 'routed-worker-production', 'PUBLISH': 'true',
             'HANDOFF_ACTIONS_READ': 'source-fixture', 'SOURCE_REPOSITORY': 'example/private',
-            'SOURCE_WORKFLOW_SHA': SHA, 'SOURCE_WORKFLOW_BRANCH': 'main', 'SOURCE_RUN_ID': '5',
+            'RELEASE_PROJECT': 'split', 'SOURCE_RUN_ID': '5',
         }
         for profile in ('production', 'bound-worker', 'routed-worker-production',
                         'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production', 'poe2-production'):
             env['HANDOFF_PROFILE'] = profile
             with self.subTest(profile=profile), mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(publisher, 'github', side_effect=lambda path, token: self.read(path)), \
+                    mock.patch.object(publisher, 'github', side_effect=lambda path, token, download=False, limit=0:
+                                      self.proof if download else self.read(path)), \
                     mock.patch.object(publisher.subprocess, 'run') as uploader:
                 with self.assertRaisesRegex(publisher.Rejected, 'approved ID and digest'):
                     publisher.run()
@@ -508,15 +527,15 @@ class PublisherTests(TestCase):
         data = stream.getvalue()
         self.artifacts['artifacts'][0]['digest'] = digest(data)
         env = {'HANDOFF_PROFILE': 'poe2-production', 'HANDOFF_ACTIONS_READ': 'read-only-fixture',
-               'SOURCE_REPOSITORY': 'example/private', 'SOURCE_WORKFLOW_SHA': SHA,
-               'SOURCE_WORKFLOW_BRANCH': 'main', 'SOURCE_RUN_ID': '5', 'WORKER_NAME': worker,
+               'SOURCE_REPOSITORY': 'example/private', 'RELEASE_PROJECT': 'poe2',
+               'SOURCE_RUN_ID': '5', 'WORKER_NAME': worker,
                'WORKER_DATABASE_ID': DATABASE, 'PATH': 'fixture', 'WRANGLER_BIN': '/test/wrangler.js',
                'CLOUDFLARE_ACCOUNT_ID': 'account-fixture', 'CLOUDFLARE_API_TOKEN': 'upload-fixture',
                'POE2_GOOGLE_CLIENT_ID': 'client-fixture', 'POE2_GOOGLE_CLIENT_SECRET': 'secret-fixture',
                'POE2_OWNER_EMAIL': 'owner@example.test', 'POE2_SESSION_SECRET': 's' * 48}
 
         def fetch(path, token, download=False, limit=publisher.MAX_ARCHIVE):
-            return data if download else self.read(path)
+            return self.downloaded(path, data) if download else self.read(path)
 
         def upload(args, cwd, **options):
             self.assertEqual((cwd / 'worker.js').read_text(), 'verified worker')

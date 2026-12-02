@@ -14,10 +14,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 
 API = 'https://api.github.com'
+GITHUB_OIDC_KEYS = 'https://token.actions.githubusercontent.com/.well-known/jwks'
 MAX_ARCHIVE = 16 * 1024 * 1024
 MAX_ISOLATED_ARCHIVE = 32 * 1024 * 1024
 FIXTURE_DATABASE = '00000000-0000-4000-8000-000000000000'
-VERIFIED_STEP = 'Store verified handoff artifact'
 
 
 class Rejected(Exception):
@@ -56,60 +56,40 @@ def github(path, token, download=False, limit=MAX_ARCHIVE):
     return data
 
 
-def select_artifact(read, repository, trusted_sha, run_id, branch='main'):
-    require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository), 'Missing or invalid private controller repository.')
-    require(re.fullmatch(r'[a-f0-9]{40}', trusted_sha), 'Missing or invalid approved controller commit.')
-    require(re.fullmatch(r'[1-9][0-9]{0,19}', run_id), 'Invalid workflow run number.')
-    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9/_-]*', branch), 'Invalid approved controller branch.')
-    run_path = f'/repos/{repository}/actions/runs/{run_id}'
-    run = read(run_path)
-    require(str(run['id']) == run_id and run['head_branch'] == branch and
-            run['path'] in ('.github/workflows/release.yml', f'.github/workflows/release.yml@refs/heads/{branch}') and
-            run['event'] == 'workflow_dispatch' and run['status'] == 'completed' and
-            run['conclusion'] == 'success' and run['head_sha'] == trusted_sha,
-            'Source run is unsuccessful or uses an unapproved controller revision.')
-    attempt = run['run_attempt']
-    require(type(attempt) is int and attempt > 0, 'Invalid source run attempt.')
-    jobs = read(f'{run_path}/attempts/{attempt}/jobs?per_page=100')['jobs']
-    for required in ('plan', 'prepare'):
-        matches = [job for job in jobs if job['name'] == required]
-        require(len(matches) == 1 and matches[0]['conclusion'] == 'success',
-                f'Source {required} job did not succeed.')
-    verify = [job for job in jobs if job['name'] == 'verify' and job['conclusion'] == 'success' and
-              any(step['name'] == VERIFIED_STEP and step['conclusion'] == 'success' for step in job['steps'])]
-    require(len(verify) == 1, 'Source verification did not produce an approved handoff.')
-    name = f'verified-handoff-{run_id}-{attempt}'
-    artifacts = read(f'{run_path}/artifacts?per_page=100')['artifacts']
-    available = [artifact for artifact in artifacts if artifact['name'] == name and artifact['expired'] is False]
-    require(len(available) == 1, 'The exact verified handoff artifact is missing or expired.')
-    artifact = available[0]
-    require(type(artifact['id']) is int and artifact['id'] > 0 and
-            re.fullmatch(r'sha256:[a-f0-9]{64}', artifact.get('digest') or ''), 'Missing GitHub artifact identity or digest.')
-    return artifact
-
-
 def signed_handoff(read, download, verify_proof, repository, run_id, branch, project, mode):
     require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository), 'Invalid private controller repository.')
     require(re.fullmatch(r'[1-9][0-9]{0,19}', run_id), 'Invalid workflow run number.')
-    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9/_-]*', branch), 'Invalid controller branch.')
     require(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', project) and mode in ('fixture', 'production'),
             'Invalid handoff purpose.')
     run_path = f'/repos/{repository}/actions/runs/{run_id}'
     run = read(run_path)
     require(str(run['id']) == run_id and run['status'] == 'completed' and
             run['conclusion'] == 'success', 'Source run is unsuccessful.')
+    if mode == 'fixture' and branch is None:
+        branch = run['head_branch']
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9/_-]*', branch or ''), 'Invalid controller branch.')
+    require(run['head_branch'] == branch and run['event'] == 'workflow_dispatch' and
+            run['path'] in ('.github/workflows/release.yml', f'.github/workflows/release.yml@refs/heads/{branch}'),
+            'Signed source run is outside the approved controller workflow.')
     attempt = run['run_attempt']
     require(type(attempt) is int and attempt > 0, 'Invalid source run attempt.')
+    jobs = read(f'{run_path}/attempts/{attempt}/jobs?per_page=100')['jobs']
+    for job in ('plan', 'prepare', 'verify', 'seal'):
+        matches = [item for item in jobs if item['name'] == f'validate / {job}']
+        require(len(matches) == 1 and matches[0]['conclusion'] == 'success', f'Source {job} job did not succeed.')
+        if job == 'verify':
+            name = 'Store verified handoff artifact' if mode == 'production' else 'Store verified private dry-run artifact'
+            require(any(step['name'] == name and step['conclusion'] == 'success' for step in matches[0]['steps']),
+                    'Source verification did not store the approved handoff.')
+        if job == 'seal':
+            require(any(step['name'] == 'Issue proof for the verified private archive' and step['conclusion'] == 'success'
+                        for step in matches[0]['steps']), 'Source verification did not issue a workflow proof.')
     response = read(f'{run_path}/artifacts?per_page=100')
     artifacts = response['artifacts']
     require(response.get('total_count', len(artifacts)) == len(artifacts), 'Incomplete private artifact list.')
     proof_name = f'handoff-proof-{run_id}-{attempt}'
     proofs = [artifact for artifact in artifacts if artifact['name'] == proof_name]
-    if not proofs:
-        return None
-    require(run['head_branch'] == branch and run['event'] == 'workflow_dispatch' and
-            run['path'] in ('.github/workflows/release.yml', f'.github/workflows/release.yml@refs/heads/{branch}'),
-            'Signed source run is outside the approved controller workflow.')
+    require(bool(proofs), 'Protected GitHub workflow proof is missing.')
     name = f'verified-handoff-{run_id}-{attempt}' if mode == 'production' else f'verified-{project}-dry-run-{run_id}-{attempt}'
 
     def exact(entries):
@@ -141,10 +121,17 @@ def signed_handoff(read, download, verify_proof, repository, run_id, branch, pro
 
 
 def verify_workflow_proof(jwt, expected):
+    with build_opener(NoRedirect).open(GITHUB_OIDC_KEYS, timeout=10) as response:
+        payload = response.read(65537)
+    require(len(payload) <= 65536, 'GitHub signature key response is too large.')
+    keys = json.loads(payload)['keys']
+    require(isinstance(keys, list) and 0 < len(keys) <= 32, 'Invalid GitHub signature keys.')
     verifier = Path(__file__).with_name('handoff-proof.mjs')
-    result = subprocess.run(['node', str(verifier), 'verify'], input=json.dumps({'token': jwt, 'expected': expected}),
+    command_env = {key: os.environ[key] for key in ('PATH', 'SystemRoot', 'WINDIR') if key in os.environ}
+    result = subprocess.run(['node', str(verifier), 'verify'],
+                            input=json.dumps({'token': jwt, 'expected': expected, 'keys': keys}),
                             text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            timeout=20, env={'PATH': os.environ['PATH']})
+                            timeout=20, env=command_env)
     require(result.returncode == 0, 'The protected GitHub workflow proof is invalid.')
 
 
@@ -428,7 +415,6 @@ def run():
     profile = os.environ.get('HANDOFF_PROFILE', 'production')
     require(profile in ('production', 'isolated', 'bound-worker', 'routed-worker', 'routed-worker-production',
                         'spa-worker', 'spa-worker-production', 'ledger-worker-production', 'dtr-worker-production', 'password-worker-production', 'media-library-production', 'poe2-production'), 'Unknown Worker handoff profile.')
-    isolated = profile == 'isolated'
     extended = profile != 'production'
     spa = profile in ('spa-worker', 'spa-worker-production')
     ledger = profile == 'ledger-worker-production'
@@ -444,20 +430,14 @@ def run():
     token = os.environ['HANDOFF_ACTIONS_READ']
     require(bool(token), 'Private artifact read access has not been configured.')
     repository = os.environ['SOURCE_REPOSITORY']
-    branch = os.environ['SOURCE_WORKFLOW_BRANCH'] if extended else 'main'
     read = lambda path: github(path, token)
     run_id = os.environ['SOURCE_RUN_ID']
-    project = os.environ.get('RELEASE_PROJECT')
-    artifact = None
-    if project:
-        mode = os.environ.get('HANDOFF_MODE', 'production')
-        require(mode != 'fixture' or not publishing, 'A fixture cannot deploy.')
-        proof_branch = 'main' if mode == 'production' else branch
-        artifact = signed_handoff(read, lambda path: github(path, token, download=True, limit=32768),
-                                  verify_workflow_proof, repository, run_id, proof_branch, project, mode)
-    if artifact is None:
-        require(os.environ.get('REQUIRE_WORKFLOW_PROOF') != 'true', 'Protected GitHub workflow proof is missing.')
-        artifact = select_artifact(read, repository, os.environ['SOURCE_WORKFLOW_SHA'], run_id, branch)
+    project = os.environ['RELEASE_PROJECT']
+    mode = os.environ.get('HANDOFF_MODE', 'production')
+    require(mode != 'fixture' or not (publishing or approval_output), 'A fixture cannot deploy.')
+    artifact = signed_handoff(read, lambda path: github(path, token, download=True, limit=32768),
+                              verify_workflow_proof, repository, run_id, 'main' if mode == 'production' else None,
+                              project, mode)
     identity = f'{artifact["id"]}:{artifact["digest"]}'
     if publishing:
         require(os.environ.get('APPROVED_ARTIFACT') == identity,
@@ -469,8 +449,12 @@ def run():
         asset_dir = 'dist-worker' if password else 'dist' if spa or ledger or dtr else 'public'
         unpack_verified(data, artifact['digest'], directory, extended, asset_dir,
                         ledger=ledger, dtr=dtr, password=password, media_library=media_library, poe2=poe2)
-        if isolated:
-            check_isolated_worker(directory, os.environ['WORKER_NAME'], os.environ['WORKER_DATABASE_ID'])
+        if mode == 'fixture':
+            config = json.loads((directory / 'wrangler.json').read_text(encoding='utf-8'))
+            require(re.fullmatch(r'[a-z0-9][a-z0-9-]*-ci', config.get('name', '')) and
+                    not {'build', 'env', 'account_id'} & set(config), 'Invalid fixture deployment configuration.')
+            if project == 'calendar':
+                check_isolated_worker(directory, config['name'], FIXTURE_DATABASE)
             print('Verified the isolated private artifact and its synthetic settings.')
             return
         settings = (directory, os.environ['WORKER_NAME'], os.environ['WORKER_DATABASE_ID'])
