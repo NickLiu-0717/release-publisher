@@ -61,6 +61,7 @@ jobs:
     outputs:
       profile: ${{ steps.app.outputs.profile }}
       environment: ${{ steps.app.outputs.environment }}
+      project: ${{ steps.app.outputs.project }}
     steps:
       - id: app
         env:
@@ -95,7 +96,7 @@ jobs:
             poe2) profile=poe2-production; environment=bound-worker-production ;;
             *) exit 1 ;;
           esac
-          printf 'profile=%s\nenvironment=%s\n' "$profile" "$environment" >> "$GITHUB_OUTPUT"
+          printf 'profile=%s\nenvironment=%s\nproject=%s\n' "$profile" "$environment" "$PROJECT" >> "$GITHUB_OUTPUT"
 
   publish:
     needs: select
@@ -105,6 +106,7 @@ jobs:
     environment: ${{ needs.select.outputs.environment }}
     env:
       HANDOFF_PROFILE: ${{ needs.select.outputs.profile }}
+      RELEASE_PROJECT: ${{ needs.select.outputs.project }}
       SOURCE_RUN_ID: ${{ inputs.source_run }}
       SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
       SOURCE_WORKFLOW_BRANCH: ${{ needs.select.outputs.profile == 'poe2-production' && 'main' || needs.select.outputs.profile != 'poe2-production' && (needs.select.outputs.profile == 'media-library-production' && 'main' || needs.select.outputs.profile != 'media-library-production' && (needs.select.outputs.profile == 'password-worker-production' && secrets.PASSWORD_WORKFLOW_BRANCH || needs.select.outputs.profile != 'password-worker-production' && (needs.select.outputs.profile == 'dtr-worker-production' && secrets.DTR_WORKFLOW_BRANCH || needs.select.outputs.profile != 'dtr-worker-production' && (needs.select.outputs.profile == 'ledger-worker-production' && secrets.LEDGER_WORKFLOW_BRANCH || needs.select.outputs.profile != 'ledger-worker-production' && secrets.SOURCE_WORKFLOW_BRANCH)))) }}
@@ -198,6 +200,8 @@ jobs:
       - name: Verify the private artifact without deployment
         env:
           HANDOFF_PROFILE: ${{ inputs.ledger_worker && 'ledger-worker-production' || inputs.spa_worker && 'spa-worker' || inputs.routed_worker && 'routed-worker' || 'isolated' }}
+          RELEASE_PROJECT: ${{ inputs.ledger_worker && 'ledger' || inputs.spa_worker && 'fridge' || inputs.routed_worker && 'split' || 'fitness' }}
+          HANDOFF_MODE: fixture
           SOURCE_RUN_ID: ${{ inputs.source_run }}
           SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
           SOURCE_WORKFLOW_BRANCH: ${{ inputs.ledger_worker && secrets.LEDGER_WORKFLOW_BRANCH || !inputs.ledger_worker && (inputs.spa_worker && secrets.SPA_WORKFLOW_BRANCH || inputs.routed_worker && secrets.ROUTED_WORKFLOW_BRANCH || secrets.SOURCE_WORKFLOW_BRANCH) }}

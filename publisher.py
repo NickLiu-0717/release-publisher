@@ -88,6 +88,66 @@ def select_artifact(read, repository, trusted_sha, run_id, branch='main'):
     return artifact
 
 
+def signed_handoff(read, download, verify_proof, repository, run_id, branch, project, mode):
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository), 'Invalid private controller repository.')
+    require(re.fullmatch(r'[1-9][0-9]{0,19}', run_id), 'Invalid workflow run number.')
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9/_-]*', branch), 'Invalid controller branch.')
+    require(re.fullmatch(r'[a-z0-9][a-z0-9-]{0,39}', project) and mode in ('fixture', 'production'),
+            'Invalid handoff purpose.')
+    run_path = f'/repos/{repository}/actions/runs/{run_id}'
+    run = read(run_path)
+    require(str(run['id']) == run_id and run['status'] == 'completed' and
+            run['conclusion'] == 'success', 'Source run is unsuccessful.')
+    attempt = run['run_attempt']
+    require(type(attempt) is int and attempt > 0, 'Invalid source run attempt.')
+    response = read(f'{run_path}/artifacts?per_page=100')
+    artifacts = response['artifacts']
+    require(response.get('total_count', len(artifacts)) == len(artifacts), 'Incomplete private artifact list.')
+    proof_name = f'handoff-proof-{run_id}-{attempt}'
+    proofs = [artifact for artifact in artifacts if artifact['name'] == proof_name]
+    if not proofs:
+        return None
+    require(run['head_branch'] == branch and run['event'] == 'workflow_dispatch' and
+            run['path'] in ('.github/workflows/release.yml', f'.github/workflows/release.yml@refs/heads/{branch}'),
+            'Signed source run is outside the approved controller workflow.')
+    name = f'verified-handoff-{run_id}-{attempt}' if mode == 'production' else f'verified-{project}-dry-run-{run_id}-{attempt}'
+
+    def exact(entries):
+        require(len(entries) == 1, 'Expected exactly one private handoff file.')
+        item = entries[0]
+        require(item.get('expired') is False and type(item.get('id')) is int and item['id'] > 0 and
+                re.fullmatch(r'sha256:[a-f0-9]{64}', item.get('digest') or ''),
+                'Missing verified artifact metadata.')
+        return item
+
+    proof = exact(proofs)
+    artifact = exact([item for item in artifacts if item['name'] == name])
+    repo = run['repository']
+    require(type(repo.get('id')) is int and repo['id'] > 0 and repo['private'] is True and
+            repo['full_name'].casefold() == repository.casefold() and
+            run['head_repository']['id'] == repo['id'], 'Unexpected source repository.')
+    data = download(f'/repos/{repository}/actions/artifacts/{proof["id"]}/zip')
+    require('sha256:' + hashlib.sha256(data).hexdigest() == proof['digest'], 'Proof archive digest differs.')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        require(len(entries) == 1 and entries[0].filename == 'proof.jwt' and
+                0 < entries[0].file_size <= 16385, 'Invalid proof archive.')
+        jwt = archive.read(entries[0]).decode('ascii').strip()
+    verify_proof(jwt, {'repository': repository, 'repositoryId': repo['id'], 'branch': branch,
+                       'runId': run_id, 'attempt': attempt, 'project': project, 'mode': mode,
+                       'artifactId': artifact['id'], 'digest': artifact['digest'],
+                       'startedAt': run['run_started_at'], 'completedAt': run['updated_at']})
+    return artifact
+
+
+def verify_workflow_proof(jwt, expected):
+    verifier = Path(__file__).with_name('handoff-proof.mjs')
+    result = subprocess.run(['node', str(verifier), 'verify'], input=json.dumps({'token': jwt, 'expected': expected}),
+                            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=20, env={'PATH': os.environ['PATH']})
+    require(result.returncode == 0, 'The protected GitHub workflow proof is invalid.')
+
+
 def unpack_verified(data, expected_digest, directory, extended=False, asset_dir='public', ledger=False, dtr=False, password=False, media_library=False, poe2=False):
     limit = MAX_ISOLATED_ARCHIVE if extended else MAX_ARCHIVE
     require(len(data) <= limit, 'Artifact archive is too large.')
@@ -385,8 +445,19 @@ def run():
     require(bool(token), 'Private artifact read access has not been configured.')
     repository = os.environ['SOURCE_REPOSITORY']
     branch = os.environ['SOURCE_WORKFLOW_BRANCH'] if extended else 'main'
-    artifact = select_artifact(lambda path: github(path, token), repository,
-                               os.environ['SOURCE_WORKFLOW_SHA'], os.environ['SOURCE_RUN_ID'], branch)
+    read = lambda path: github(path, token)
+    run_id = os.environ['SOURCE_RUN_ID']
+    project = os.environ.get('RELEASE_PROJECT')
+    artifact = None
+    if project:
+        mode = os.environ.get('HANDOFF_MODE', 'production')
+        require(mode != 'fixture' or not publishing, 'A fixture cannot deploy.')
+        proof_branch = 'main' if mode == 'production' else branch
+        artifact = signed_handoff(read, lambda path: github(path, token, download=True, limit=32768),
+                                  verify_workflow_proof, repository, run_id, proof_branch, project, mode)
+    if artifact is None:
+        require(os.environ.get('REQUIRE_WORKFLOW_PROOF') != 'true', 'Protected GitHub workflow proof is missing.')
+        artifact = select_artifact(read, repository, os.environ['SOURCE_WORKFLOW_SHA'], run_id, branch)
     identity = f'{artifact["id"]}:{artifact["digest"]}'
     if publishing:
         require(os.environ.get('APPROVED_ARTIFACT') == identity,
