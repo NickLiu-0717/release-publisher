@@ -1,0 +1,270 @@
+name: Protected release validation
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Approved project key
+        required: true
+        type: string
+      revision:
+        description: Full SHA of the approved source commit
+        required: true
+        type: string
+      publish:
+        description: Reserved; the private controller rejects production uploads
+        type: boolean
+        default: false
+      export_production:
+        description: Prepare a verified production artifact for the separate publisher
+        type: boolean
+        default: false
+
+    secrets:
+      SOURCE_APP_PRIVATE_KEY:
+        required: true
+      CALENDAR_D1_DATABASE_ID:
+        required: false
+      FRIDGE_D1_DATABASE_ID:
+        required: false
+      SPLIT_D1_DATABASE_ID:
+        required: false
+      DTR_RELEASE_SETTINGS:
+        required: false
+      LEDGER_D1_DATABASE_ID:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.project }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_PROJECT: ${{ inputs.project }}
+  RELEASE_REVISION: ${{ inputs.revision }}
+  RELEASE_PUBLISH: ${{ inputs.publish }}
+  RELEASE_EXPORT: ${{ inputs.export_production }}
+
+jobs:
+  plan:
+    if: github.repository == 'NickLiu-0717/release-control' && github.event_name == 'workflow_dispatch' && inputs.publish == false && (inputs.export_production == false || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      policy_revision: ${{ steps.policy.outputs.revision }}
+      repository: ${{ steps.target.outputs.repository }}
+      source_owner: ${{ steps.target.outputs.source_owner }}
+      source_name: ${{ steps.target.outputs.source_name }}
+      branch: ${{ steps.target.outputs.branch }}
+      runner: ${{ steps.target.outputs.runner }}
+      environment: ${{ steps.target.outputs.environment }}
+      dry_run_target: ${{ steps.target.outputs.dry_run_target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NickLiu-0717/release-publisher
+          ref: refs/heads/main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: controller-data
+          sparse-checkout: projects.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - id: target
+        run: node scripts/release.mjs plan "$RELEASE_PROJECT" "$RELEASE_REVISION" "$RELEASE_PUBLISH"
+      - id: policy
+        shell: bash
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: plan
+    runs-on: ${{ needs.plan.outputs.runner }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      prepared_digest: ${{ steps.prepare.outputs.prepared_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NickLiu-0717/release-publisher
+          ref: ${{ needs.plan.outputs.policy_revision }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: controller-data
+          sparse-checkout: projects.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - name: Mint a read-only source installation token
+        id: source-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.SOURCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ needs.plan.outputs.source_owner }}
+          repositories: ${{ needs.plan.outputs.source_name }}
+          permission-contents: read
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ needs.plan.outputs.repository }}
+          ref: refs/heads/${{ needs.plan.outputs.branch }}
+          path: source
+          persist-credentials: false
+          token: ${{ steps.source-token.outputs.token }}
+      - name: Install release dependencies
+        uses: ./.github/actions/release-dependencies
+        with:
+          project: ${{ inputs.project }}
+      - id: prepare
+        env:
+          POE2_D1_DATABASE_ID: ${{ inputs.project == 'poe2' && inputs.export_production && vars.POE2_D1_DATABASE_ID || '' }}
+          POE2_WRANGLER_BIN: ${{ runner.temp }}/wrangler/node_modules/wrangler/bin/wrangler.js
+          POE2_TEST_PLAYWRIGHT: ${{ runner.temp }}/poe2-browser/node_modules/playwright
+          CALENDAR_D1_DATABASE_ID: ${{ inputs.project == 'calendar' && inputs.export_production && secrets.CALENDAR_D1_DATABASE_ID || '' }}
+          MEDIA_LIBRARY_D1_DATABASE_ID: ${{ inputs.project == 'media-library' && inputs.export_production && vars.MEDIA_LIBRARY_D1_DATABASE_ID || '' }}
+          MEDIA_LIBRARY_WRANGLER_BIN: ${{ runner.temp }}/wrangler/node_modules/wrangler/bin/wrangler.js
+          CALENDAR_WRANGLER_BIN: ${{ runner.temp }}/calendar-wrangler/node_modules/wrangler/bin/wrangler.js
+          FRIDGE_D1_DATABASE_ID: ${{ inputs.project == 'fridge' && inputs.export_production && secrets.FRIDGE_D1_DATABASE_ID || '' }}
+          SPLIT_D1_DATABASE_ID: ${{ inputs.project == 'split' && inputs.export_production && secrets.SPLIT_D1_DATABASE_ID || '' }}
+          DTR_RELEASE_SETTINGS: ${{ inputs.project == 'dtr' && inputs.export_production && secrets.DTR_RELEASE_SETTINGS || '' }}
+          FITNESS_D1_DATABASE_ID: ${{ inputs.project == 'fitness' && inputs.export_production && vars.FITNESS_D1_DATABASE_ID || '' }}
+          LEDGER_D1_DATABASE_ID: ${{ inputs.project == 'ledger' && inputs.export_production && secrets.LEDGER_D1_DATABASE_ID || '' }}
+        run: node scripts/release.mjs prepare "$RELEASE_PROJECT" "$RELEASE_REVISION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        id: artifact
+        with:
+          name: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
+  verify:
+    needs: [plan, prepare]
+    runs-on: ${{ needs.plan.outputs.runner }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      handoff_id: ${{ steps.handoff.outputs.artifact-id || steps.fixture.outputs.artifact-id }}
+      handoff_digest: ${{ steps.handoff.outputs.artifact-digest || steps.fixture.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NickLiu-0717/release-publisher
+          ref: ${{ needs.plan.outputs.policy_revision }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: controller-data
+          sparse-checkout: projects.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - name: Mint a read-only source installation token
+        if: needs.plan.outputs.dry_run_target != ''
+        id: source-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.SOURCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SOURCE_APP_PRIVATE_KEY }}
+          owner: ${{ needs.plan.outputs.source_owner }}
+          repositories: ${{ needs.plan.outputs.source_name }}
+          permission-contents: read
+      - if: needs.plan.outputs.dry_run_target != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ needs.plan.outputs.repository }}
+          ref: ${{ inputs.revision }}
+          path: source
+          persist-credentials: false
+          token: ${{ steps.source-token.outputs.token }}
+      - name: Install release dependencies
+        uses: ./.github/actions/release-dependencies
+        with:
+          project: ${{ inputs.project }}
+          dtr-browser: ${{ inputs.project == 'dtr' && 'true' || 'false' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
+          merge-multiple: true
+          path: candidate
+      - id: verify
+        env:
+          POE2_D1_DATABASE_ID: ${{ inputs.project == 'poe2' && inputs.export_production && vars.POE2_D1_DATABASE_ID || '' }}
+          POE2_WRANGLER_BIN: ${{ runner.temp }}/wrangler/node_modules/wrangler/bin/wrangler.js
+          POE2_TEST_PLAYWRIGHT: ${{ runner.temp }}/poe2-browser/node_modules/playwright
+          CALENDAR_D1_DATABASE_ID: ${{ inputs.project == 'calendar' && inputs.export_production && secrets.CALENDAR_D1_DATABASE_ID || '' }}
+          MEDIA_LIBRARY_D1_DATABASE_ID: ${{ inputs.project == 'media-library' && inputs.export_production && vars.MEDIA_LIBRARY_D1_DATABASE_ID || '' }}
+          MEDIA_LIBRARY_WRANGLER_BIN: ${{ runner.temp }}/wrangler/node_modules/wrangler/bin/wrangler.js
+          CALENDAR_WRANGLER_BIN: ${{ runner.temp }}/calendar-wrangler/node_modules/wrangler/bin/wrangler.js
+          FRIDGE_D1_DATABASE_ID: ${{ inputs.project == 'fridge' && inputs.export_production && secrets.FRIDGE_D1_DATABASE_ID || '' }}
+          SPLIT_D1_DATABASE_ID: ${{ inputs.project == 'split' && inputs.export_production && secrets.SPLIT_D1_DATABASE_ID || '' }}
+          DTR_PLAYWRIGHT_PACKAGE: ${{ inputs.project == 'dtr' && format('{0}/dtr-browser/package.json', runner.temp) || '' }}
+          DTR_RELEASE_SETTINGS: ${{ inputs.project == 'dtr' && inputs.export_production && secrets.DTR_RELEASE_SETTINGS || '' }}
+          PREPARED_DIGEST: ${{ needs.prepare.outputs.prepared_digest }}
+          LEDGER_D1_DATABASE_ID: ${{ inputs.project == 'ledger' && inputs.export_production && secrets.LEDGER_D1_DATABASE_ID || '' }}
+        run: node scripts/release.mjs verify "$RELEASE_PROJECT" "$RELEASE_REVISION"
+      - name: Store verified handoff artifact
+        id: handoff
+        if: inputs.export_production && !inputs.publish && steps.verify.outputs.digest != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-handoff-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
+      - name: Store verified private dry-run artifact
+        id: fixture
+        if: ${{ !inputs.publish && !inputs.export_production && steps.verify.outputs.digest != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-${{ inputs.project }}-dry-run-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 2
+
+  seal:
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: NickLiu-0717/release-publisher
+          ref: ${{ needs.plan.outputs.policy_revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+      - name: Issue proof for the verified private archive
+        env:
+          HANDOFF_ID: ${{ needs.verify.outputs.handoff_id }}
+          HANDOFF_DIGEST: ${{ needs.verify.outputs.handoff_digest }}
+          HANDOFF_MODE: ${{ inputs.export_production && 'production' || 'fixture' }}
+        run: node handoff-proof.mjs issue proof.jwt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: handoff-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: proof.jwt
+          if-no-files-found: error
+          retention-days: 2

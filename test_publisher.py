@@ -169,7 +169,7 @@ class PublisherTests(TestCase):
                 output.write_text('')
                 subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], check=True,
                                env={**env, 'PROJECT': project})
-                self.assertEqual(output.read_text(), f'profile={profile}\nenvironment={environment}\n')
+                self.assertEqual(output.read_text(), f'profile={profile}\nenvironment={environment}\nproject={project}\n')
         for overrides in ({'PROJECT': 'unknown'}, {'PROJECT': 'ledger', 'SPA': 'true'}):
             output.write_text('')
             result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', script], env={**env, **overrides})

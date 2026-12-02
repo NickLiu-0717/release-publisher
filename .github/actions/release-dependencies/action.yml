@@ -1,0 +1,76 @@
+name: Install release dependencies
+description: Restore package data and install dependencies for the checked-out App
+inputs:
+  project:
+    description: Registered App key
+    required: true
+  dtr-browser:
+    description: Install the browser needed for DTR release regressions
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Install App and release tools
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        DTR_BROWSER: ${{ inputs.dtr-browser }}
+        npm_config_cache: ${{ runner.temp }}/release-npm
+        npm_config_prefer_offline: 'true'
+      run: |
+        install_app() {
+          case "$PROJECT" in
+            fitness|calendar)
+              (cd source && npm ci --no-audit --no-fund)
+              ;;
+            split|fridge|ledger|poe2)
+              flags=()
+              if [[ "$PROJECT" == split ]]; then
+                flags+=(--ignore-scripts)
+              fi
+              (cd source && npx --yes pnpm@11.25.0 install --frozen-lockfile --prefer-offline --store-dir "$RUNNER_TEMP/release-pnpm" --config.side-effects-cache=false "${flags[@]}")
+              ;;
+            dtr|password|media-library)
+              ;;
+            *)
+              echo "Unregistered dependency configuration" >&2
+              return 1
+              ;;
+          esac
+        }
+        install_tools() {
+          case "$PROJECT" in
+            calendar)
+              npm install --prefix "$RUNNER_TEMP/calendar-wrangler" --ignore-scripts --no-audit --no-fund wrangler@4.156.0 || return
+              ;;
+            ledger|password|dtr|media-library|poe2)
+              npm install --prefix "$RUNNER_TEMP/wrangler" --ignore-scripts --no-audit --no-fund wrangler@4.156.0 || return
+              ;;
+          esac
+          if [[ "$PROJECT" == poe2 ]]; then
+            npm install --prefix "$RUNNER_TEMP/poe2-browser" --ignore-scripts --no-audit --no-fund playwright@1.62.1 || return
+          fi
+          if [[ "$PROJECT" == dtr && "$DTR_BROWSER" == true ]]; then
+            npm install --prefix "$RUNNER_TEMP/dtr-browser" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          fi
+        }
+
+        # Install into separate directories and require both results before saving the cache.
+        install_tools &
+        tools_pid=$!
+        install_app &
+        app_pid=$!
+        status=0
+        wait "$app_pid" || status=$?
+        wait "$tools_pid" || status=$?
+        exit "$status"
+
+    - name: Install DTR Chromium headless shell
+      if: inputs.project == 'dtr' && inputs.dtr-browser == 'true'
+      shell: bash
+      run: node "$RUNNER_TEMP/dtr-browser/node_modules/playwright/cli.js" install chromium --only-shell
+
+    - name: Install POE2 Chromium headless shell
+      if: inputs.project == 'poe2'
+      shell: bash
+      run: node "$RUNNER_TEMP/poe2-browser/node_modules/playwright/cli.js" install chromium --only-shell
