@@ -60,8 +60,7 @@ async function fetchJson(url, options) {
 async function main() {
   const [mode, filename] = process.argv.slice(2);
   if (mode === 'verify') {
-    const {token, expected} = JSON.parse(readFileSync(0, 'utf8'));
-    const {keys} = await fetchJson(issuer + '/.well-known/jwks');
+    const {token, expected, keys} = JSON.parse(readFileSync(0, 'utf8'));
     verifyProof(token, keys, expected);
     return;
   }

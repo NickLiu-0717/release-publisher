@@ -24,6 +24,11 @@ class SignedHandoffTests(unittest.TestCase):
         self.artifacts = [self.artifact, self.proof]
         self.proof_data = proof
         self.verifications = []
+        self.jobs = [{'name': f'validate / {name}', 'conclusion': 'success', 'steps': []}
+                     for name in ('plan', 'prepare', 'verify', 'seal')]
+        self.jobs[2]['steps'] = [{'name': 'Store verified handoff artifact', 'conclusion': 'success'},
+                                 {'name': 'Store verified private dry-run artifact', 'conclusion': 'success'}]
+        self.jobs[3]['steps'] = [{'name': 'Issue proof for the verified private archive', 'conclusion': 'success'}]
 
     @staticmethod
     def archive(name, value):
@@ -38,6 +43,8 @@ class SignedHandoffTests(unittest.TestCase):
                 return self.run
             if path == self.path + '/artifacts?per_page=100':
                 return {'artifacts': self.artifacts, 'total_count': len(self.artifacts)}
+            if path == self.path + '/attempts/2/jobs?per_page=100':
+                return {'jobs': self.jobs}
             self.fail('Unexpected metadata request')
 
         def download(path):
@@ -59,7 +66,8 @@ class SignedHandoffTests(unittest.TestCase):
 
     def test_old_attempt_is_not_an_accepted_proof(self):
         self.proof['name'] = 'handoff-proof-555-1'
-        self.assertIsNone(self.select())
+        with self.assertRaisesRegex(publisher.Rejected, 'workflow proof is missing'):
+            self.select()
         self.assertEqual(self.verifications, [])
 
     def test_changed_proof_or_duplicate_archive_stop_before_verification(self):
