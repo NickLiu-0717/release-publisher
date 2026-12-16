@@ -498,12 +498,12 @@ def run():
             with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w', encoding='utf-8') as data_file:
                 json.dump(values, data_file)
             args += ['--secrets-file', str(path)]
-        diagnostics = {'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT, 'encoding': 'utf-8', 'errors': 'replace'} if (media_library or poe2) else {
+        diagnostics = {'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT, 'encoding': 'utf-8', 'errors': 'replace'} if (dtr or media_library or poe2) else {
             'stdout': subprocess.DEVNULL, 'stderr': subprocess.DEVNULL
         }
         result = subprocess.run(args,
                                 cwd=directory, env=env, timeout=180, **diagnostics)
-        if (media_library or poe2) and result.returncode:
+        if (dtr or media_library or poe2) and result.returncode:
             print(redacted_worker_failure(result.stdout), flush=True)
         require(result.returncode == 0, 'Cloudflare deployment did not report success; inspect Cloudflare before retrying.')
         print('Cloudflare deployment succeeded.')
