@@ -146,7 +146,7 @@ jobs:
         env:
           APPROVED_ARTIFACT: ${{ steps.approval.outputs.artifact }}
           # 4.156.2 fixes dashboard metadata lookup with a Worker-scoped token.
-          WRANGLER_VERSION: ${{ (needs.select.outputs.profile == 'media-library-production' || needs.select.outputs.profile == 'poe2-production') && '4.156.2' || '4.156.0' }}
+          WRANGLER_VERSION: ${{ (needs.select.outputs.profile == 'dtr-worker-production' || needs.select.outputs.profile == 'media-library-production' || needs.select.outputs.profile == 'poe2-production') && '4.156.2' || '4.156.0' }}
         run: |
           [[ -n "$APPROVED_ARTIFACT" ]]
           node -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1)'
